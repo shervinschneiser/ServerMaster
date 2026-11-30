@@ -8,6 +8,8 @@ from app.core.logging import configure_logging
 from app.api.health import router as health_router
 from app.middleware.request_id import RequestIDMiddleware
 from app.core.exception_handlers import register_exception_handlers
+from app.api.version import router as version_router
+
 
 configure_logging()
 
@@ -23,6 +25,7 @@ register_exception_handlers(app)
 app.include_router(servers_router)
 app.include_router(health_router)
 app.add_middleware(RequestIDMiddleware)
+app.include_router(version_router)
 
 
 @app.get("/health")

@@ -10,6 +10,7 @@ from app.middleware.request_id import RequestIDMiddleware
 from app.core.exception_handlers import register_exception_handlers
 from app.api.version import router as version_router
 from app.core.cors import configure_cors
+from app.core.metrics import MetricsMiddleware, router as metrics_router
 
 
 configure_logging()
@@ -22,7 +23,8 @@ app = FastAPI(
     version="0.1.0",
 )
 register_exception_handlers(app)
-
+app.add_middleware(MetricsMiddleware)
+app.include_router(metrics_router)
 app.include_router(servers_router)
 app.include_router(health_router)
 app.add_middleware(RequestIDMiddleware)

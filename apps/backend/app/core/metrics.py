@@ -2,8 +2,9 @@ import time
 from collections import defaultdict
 from threading import Lock
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+from app.core.metrics_auth import verify_metrics_api_key
 
 router = APIRouter(tags=["Metrics"])
 
@@ -54,7 +55,10 @@ class MetricsMiddleware:
                     _error_counts[metric_key] += 1
 
 
-@router.get("/metrics")
+@router.get(
+    "/metrics",
+    dependencies=[Depends(verify_metrics_api_key)],
+)
 async def get_metrics() -> dict:
     with _lock:
         return {

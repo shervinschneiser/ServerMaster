@@ -1,6 +1,7 @@
 import logging
 
 from fastapi import FastAPI
+from fastapi.middleware.gzip import GZipMiddleware
 
 from app.api.health import router as health_router
 from app.api.servers import router as servers_router
@@ -22,12 +23,8 @@ app = FastAPI(
     title=settings.app_name,
     version="0.1.0",
     description=("Backend API for ServerPulse, a Linux server monitoring platform."),
-    contact={
-        "name": "ServerPulse",
-    },
-    license_info={
-        "name": "MIT",
-    },
+    contact={"name": "ServerPulse"},
+    license_info={"name": "MIT"},
     openapi_tags=[
         {
             "name": "Servers",
@@ -50,6 +47,11 @@ app = FastAPI(
 
 register_exception_handlers(app)
 
+app.add_middleware(
+    GZipMiddleware,
+    minimum_size=1000,
+    compresslevel=5,
+)
 app.add_middleware(MetricsMiddleware)
 app.add_middleware(RequestIDMiddleware)
 

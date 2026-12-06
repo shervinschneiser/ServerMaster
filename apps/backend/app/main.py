@@ -9,6 +9,7 @@ from app.api.version import router as version_router
 from app.core.config import get_settings
 from app.core.cors import configure_cors
 from app.core.exception_handlers import register_exception_handlers
+from app.core.lifespan import lifespan
 from app.core.logging import configure_logging
 from app.core.metrics import MetricsMiddleware, router as metrics_router
 from app.middleware.request_id import RequestIDMiddleware
@@ -43,6 +44,7 @@ app = FastAPI(
             "description": "API request metrics.",
         },
     ],
+    lifespan=lifespan,
 )
 
 register_exception_handlers(app)

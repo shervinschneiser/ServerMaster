@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.session import get_db_session
@@ -67,3 +68,39 @@ async def rotate_agent_token(
         created_at=new_token.created_at,
         token=raw_token,
     )
+
+
+@router.post("/{server_id}/tokens/revoke-all")
+async def revoke_all_agent_tokens(
+    server_id: int,
+    session: AsyncSession = Depends(get_db_session),
+) -> dict[str, int | str]:
+    server = await session.get(Server, server_id)
+
+    if server is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Server not found",
+        )
+
+    statement = select(AgentToken).where(
+        AgentToken.server_id == server_id,
+        AgentToken.revoked_at.is_(None),
+    )
+
+    result = await session.scalars(statement)
+    active_tokens = result.all()
+
+    now = datetime.now(UTC)
+
+    for token in active_tokens:
+        token.revoked_at = now
+
+    if active_tokens:
+        await session.commit()
+
+    return {
+        "status": "ok",
+        "server_id": server_id,
+        "revoked_count": len(active_tokens),
+    }

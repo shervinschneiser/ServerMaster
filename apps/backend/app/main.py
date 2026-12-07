@@ -13,6 +13,7 @@ from app.core.lifespan import lifespan
 from app.core.logging import configure_logging
 from app.core.metrics import MetricsMiddleware, router as metrics_router
 from app.middleware.request_id import RequestIDMiddleware
+from app.api.agent_tokens import router as agent_tokens_router
 
 
 configure_logging()
@@ -63,6 +64,7 @@ app.include_router(servers_router)
 app.include_router(health_router)
 app.include_router(version_router)
 app.include_router(metrics_router)
+app.include_router(agent_tokens_router)
 
 
 @app.get("/", tags=["System"])

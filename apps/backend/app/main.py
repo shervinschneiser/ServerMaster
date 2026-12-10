@@ -14,6 +14,7 @@ from app.core.logging import configure_logging
 from app.core.metrics import MetricsMiddleware, router as metrics_router
 from app.middleware.request_id import RequestIDMiddleware
 from app.api.agent_tokens import router as agent_tokens_router
+from app.api.server_operations import router as server_operations_router
 
 
 configure_logging()
@@ -60,6 +61,7 @@ app.add_middleware(RequestIDMiddleware)
 
 configure_cors(app)
 
+app.include_router(server_operations_router)
 app.include_router(servers_router)
 app.include_router(health_router)
 app.include_router(version_router)

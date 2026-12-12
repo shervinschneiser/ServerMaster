@@ -92,13 +92,16 @@ async def get_servers_status(
 
 @router.get("/export")
 async def export_servers(
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    status_filter: Literal["online", "offline"] | None = Query(
+        default=None,
+        alias="status",
+    ),
     session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     now = datetime.now(UTC)
 
-    statement = select(Server).order_by(Server.id.asc())
-    result = await session.scalars(statement)
-    servers = result.all()
+    servers = await get_filtered_servers(session, search)
 
     output = StringIO()
     writer = csv.writer(output)
@@ -117,6 +120,12 @@ async def export_servers(
 
     for server in servers:
         online = is_server_online(server, now)
+
+        if status_filter == "online" and not online:
+            continue
+
+        if status_filter == "offline" and online:
+            continue
 
         writer.writerow(
             [

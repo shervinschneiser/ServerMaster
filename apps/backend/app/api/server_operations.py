@@ -1,9 +1,10 @@
 import csv
 from datetime import UTC, datetime
 from io import StringIO
+from typing import Literal
 
-from fastapi import APIRouter, Depends, Response
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, Query, Response
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.servers import HEARTBEAT_TIMEOUT, is_server_online
@@ -13,20 +14,48 @@ from app.models.server import Server
 router = APIRouter(prefix="/servers", tags=["Server Operations"])
 
 
+async def get_filtered_servers(
+    session: AsyncSession,
+    search: str | None = None,
+) -> list[Server]:
+    statement = select(Server).order_by(Server.id.asc())
+
+    if search:
+        search_term = f"%{search.strip()}%"
+        statement = statement.where(
+            or_(
+                Server.name.ilike(search_term),
+                Server.hostname.ilike(search_term),
+            )
+        )
+
+    result = await session.scalars(statement)
+    return list(result.all())
+
+
 @router.get("/status")
 async def get_servers_status(
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    status_filter: Literal["online", "offline"] | None = Query(
+        default=None,
+        alias="status",
+    ),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict:
     now = datetime.now(UTC)
 
-    statement = select(Server).order_by(Server.id.asc())
-    result = await session.scalars(statement)
-    servers = result.all()
+    servers = await get_filtered_servers(session, search)
 
     items = []
 
     for server in servers:
         online = is_server_online(server, now)
+
+        if status_filter == "online" and not online:
+            continue
+
+        if status_filter == "offline" and online:
+            continue
 
         seconds_since_heartbeat = None
 

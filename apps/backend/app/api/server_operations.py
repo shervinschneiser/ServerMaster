@@ -4,7 +4,7 @@ from io import StringIO
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Response
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.servers import HEARTBEAT_TIMEOUT, is_server_online
@@ -14,20 +14,26 @@ from app.models.server import Server
 router = APIRouter(prefix="/servers", tags=["Server Operations"])
 
 
-async def get_filtered_servers(
-    session: AsyncSession,
-    search: str | None = None,
-) -> list[Server]:
-    statement = select(Server).order_by(Server.id.asc())
+def get_server_filters(search: str | None = None) -> list:
+    filters = []
 
     if search:
         search_term = f"%{search.strip()}%"
-        statement = statement.where(
+        filters.append(
             or_(
                 Server.name.ilike(search_term),
                 Server.hostname.ilike(search_term),
             )
         )
+
+    return filters
+
+
+async def get_filtered_servers(
+    session: AsyncSession,
+    search: str | None = None,
+) -> list[Server]:
+    statement = select(Server).where(*get_server_filters(search)).order_by(Server.id.asc())
 
     result = await session.scalars(statement)
     return list(result.all())
@@ -40,11 +46,20 @@ async def get_servers_status(
         default=None,
         alias="status",
     ),
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict:
     now = datetime.now(UTC)
+    filters = get_server_filters(search)
 
-    servers = await get_filtered_servers(session, search)
+    count_statement = select(func.count(Server.id)).where(*filters)
+    total = await session.scalar(count_statement) or 0
+
+    statement = select(Server).where(*filters).order_by(Server.id.asc()).offset(skip).limit(limit)
+
+    result = await session.scalars(statement)
+    servers = result.all()
 
     items = []
 
@@ -82,9 +97,13 @@ async def get_servers_status(
     online_count = sum(1 for server in items if server["is_online"])
 
     return {
-        "total": len(items),
+        "total": total,
+        "returned": len(items),
         "online": online_count,
         "offline": len(items) - online_count,
+        "skip": skip,
+        "limit": limit,
+        "has_more": skip + limit < total,
         "heartbeat_timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
         "servers": items,
     }
@@ -100,7 +119,6 @@ async def export_servers(
     session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     now = datetime.now(UTC)
-
     servers = await get_filtered_servers(session, search)
 
     output = StringIO()

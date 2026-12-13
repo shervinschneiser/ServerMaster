@@ -29,6 +29,18 @@ def get_server_filters(search: str | None = None) -> list:
     return filters
 
 
+def safe_csv_value(value: str | None) -> str:
+    if value is None:
+        return ""
+
+    dangerous_prefixes = ("=", "+", "-", "@")
+
+    if value.lstrip(" \t\r\n").startswith(dangerous_prefixes):
+        return f"'{value}"
+
+    return value
+
+
 async def get_filtered_servers(
     session: AsyncSession,
     search: str | None = None,
@@ -148,8 +160,8 @@ async def export_servers(
         writer.writerow(
             [
                 server.id,
-                server.name,
-                server.hostname,
+                safe_csv_value(server.name),
+                safe_csv_value(server.hostname),
                 "online" if online else "offline",
                 online,
                 (server.created_at.isoformat() if server.created_at is not None else ""),

@@ -4,7 +4,7 @@ from io import StringIO
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query, Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.servers import HEARTBEAT_TIMEOUT, is_server_online
@@ -14,7 +14,11 @@ from app.models.server import Server
 router = APIRouter(prefix="/servers", tags=["Server Operations"])
 
 
-def get_server_filters(search: str | None = None) -> list:
+def get_server_filters(
+    search: str | None = None,
+    status_filter: Literal["online", "offline"] | None = None,
+    now: datetime | None = None,
+) -> list:
     filters = []
 
     if search:
@@ -26,26 +30,35 @@ def get_server_filters(search: str | None = None) -> list:
             )
         )
 
+    if status_filter is not None:
+        current_time = now or datetime.now(UTC)
+        cutoff = current_time - HEARTBEAT_TIMEOUT
+
+        online_condition = and_(
+            Server.is_online.is_(True),
+            Server.last_seen_at.is_not(None),
+            Server.last_seen_at >= cutoff,
+        )
+
+        if status_filter == "online":
+            filters.append(online_condition)
+        else:
+            filters.append(not_(online_condition))
+
     return filters
-
-
-def safe_csv_value(value: str | None) -> str:
-    if value is None:
-        return ""
-
-    dangerous_prefixes = ("=", "+", "-", "@")
-
-    if value.lstrip(" \t\r\n").startswith(dangerous_prefixes):
-        return f"'{value}"
-
-    return value
 
 
 async def get_filtered_servers(
     session: AsyncSession,
     search: str | None = None,
+    status_filter: Literal["online", "offline"] | None = None,
+    now: datetime | None = None,
 ) -> list[Server]:
-    statement = select(Server).where(*get_server_filters(search)).order_by(Server.id.asc())
+    statement = (
+        select(Server)
+        .where(*get_server_filters(search, status_filter, now))
+        .order_by(Server.id.asc())
+    )
 
     result = await session.scalars(statement)
     return list(result.all())
@@ -63,7 +76,8 @@ async def get_servers_status(
     session: AsyncSession = Depends(get_db_session),
 ) -> dict:
     now = datetime.now(UTC)
-    filters = get_server_filters(search)
+
+    filters = get_server_filters(search, status_filter, now)
 
     count_statement = select(func.count(Server.id)).where(*filters)
     total = await session.scalar(count_statement) or 0
@@ -77,12 +91,6 @@ async def get_servers_status(
 
     for server in servers:
         online = is_server_online(server, now)
-
-        if status_filter == "online" and not online:
-            continue
-
-        if status_filter == "offline" and online:
-            continue
 
         seconds_since_heartbeat = None
 
@@ -115,7 +123,7 @@ async def get_servers_status(
         "offline": len(items) - online_count,
         "skip": skip,
         "limit": limit,
-        "has_more": skip + limit < total,
+        "has_more": skip + len(items) < total,
         "heartbeat_timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
         "servers": items,
     }
@@ -131,7 +139,13 @@ async def export_servers(
     session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     now = datetime.now(UTC)
-    servers = await get_filtered_servers(session, search)
+
+    servers = await get_filtered_servers(
+        session=session,
+        search=search,
+        status_filter=status_filter,
+        now=now,
+    )
 
     output = StringIO()
     writer = csv.writer(output)
@@ -151,12 +165,6 @@ async def export_servers(
     for server in servers:
         online = is_server_online(server, now)
 
-        if status_filter == "online" and not online:
-            continue
-
-        if status_filter == "offline" and online:
-            continue
-
         writer.writerow(
             [
                 server.id,
@@ -174,3 +182,15 @@ async def export_servers(
         media_type="text/csv",
         headers={"Content-Disposition": ('attachment; filename="serverpulse-inventory.csv"')},
     )
+
+
+def safe_csv_value(value: str | None) -> str:
+    if value is None:
+        return ""
+
+    dangerous_prefixes = ("=", "+", "-", "@")
+
+    if value.lstrip(" \t\r\n").startswith(dangerous_prefixes):
+        return f"'{value}"
+
+    return value

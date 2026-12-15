@@ -13,6 +13,16 @@ from app.models.server import Server
 
 router = APIRouter(prefix="/servers", tags=["Server Operations"])
 
+SortField = Literal[
+    "id",
+    "name",
+    "hostname",
+    "created_at",
+    "last_seen_at",
+]
+
+SortOrder = Literal["asc", "desc"]
+
 
 def get_server_filters(
     search: str | None = None,
@@ -48,16 +58,41 @@ def get_server_filters(
     return filters
 
 
+def get_sort_expression(
+    sort_by: SortField,
+    sort_order: SortOrder,
+):
+    sort_columns = {
+        "id": Server.id,
+        "name": Server.name,
+        "hostname": Server.hostname,
+        "created_at": Server.created_at,
+        "last_seen_at": Server.last_seen_at,
+    }
+
+    column = sort_columns[sort_by]
+
+    if sort_order == "desc":
+        return column.desc().nullslast()
+
+    return column.asc().nullslast()
+
+
 async def get_filtered_servers(
     session: AsyncSession,
     search: str | None = None,
     status_filter: Literal["online", "offline"] | None = None,
     now: datetime | None = None,
+    sort_by: SortField = "id",
+    sort_order: SortOrder = "asc",
 ) -> list[Server]:
     statement = (
         select(Server)
         .where(*get_server_filters(search, status_filter, now))
-        .order_by(Server.id.asc())
+        .order_by(
+            get_sort_expression(sort_by, sort_order),
+            Server.id.asc(),
+        )
     )
 
     result = await session.scalars(statement)
@@ -71,6 +106,8 @@ async def get_servers_status(
         default=None,
         alias="status",
     ),
+    sort_by: SortField = Query(default="id"),
+    sort_order: SortOrder = Query(default="asc"),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
     session: AsyncSession = Depends(get_db_session),
@@ -82,7 +119,16 @@ async def get_servers_status(
     count_statement = select(func.count(Server.id)).where(*filters)
     total = await session.scalar(count_statement) or 0
 
-    statement = select(Server).where(*filters).order_by(Server.id.asc()).offset(skip).limit(limit)
+    statement = (
+        select(Server)
+        .where(*filters)
+        .order_by(
+            get_sort_expression(sort_by, sort_order),
+            Server.id.asc(),
+        )
+        .offset(skip)
+        .limit(limit)
+    )
 
     result = await session.scalars(statement)
     servers = result.all()
@@ -124,6 +170,8 @@ async def get_servers_status(
         "skip": skip,
         "limit": limit,
         "has_more": skip + len(items) < total,
+        "sort_by": sort_by,
+        "sort_order": sort_order,
         "heartbeat_timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
         "servers": items,
     }
@@ -136,6 +184,8 @@ async def export_servers(
         default=None,
         alias="status",
     ),
+    sort_by: SortField = Query(default="id"),
+    sort_order: SortOrder = Query(default="asc"),
     session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     now = datetime.now(UTC)
@@ -145,6 +195,8 @@ async def export_servers(
         search=search,
         status_filter=status_filter,
         now=now,
+        sort_by=sort_by,
+        sort_order=sort_order,
     )
 
     output = StringIO()

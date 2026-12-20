@@ -3,13 +3,14 @@ from datetime import UTC, datetime
 from io import StringIO
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import and_, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.servers import HEARTBEAT_TIMEOUT, is_server_online
 from app.db.session import get_db_session
 from app.models.server import Server
+
 
 router = APIRouter(prefix="/servers", tags=["Server Operations"])
 
@@ -23,16 +24,47 @@ SortField = Literal[
 
 SortOrder = Literal["asc", "desc"]
 
+ServerStatus = Literal["online", "offline"]
+
+
+def validate_date_range(
+    start: datetime | None,
+    end: datetime | None,
+    field_name: str,
+) -> None:
+    if start is not None and start.tzinfo is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_name}_after must include a timezone",
+        )
+
+    if end is not None and end.tzinfo is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_name}_before must include a timezone",
+        )
+
+    if start is not None and end is not None and start > end:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"{field_name}_after cannot be later than {field_name}_before",
+        )
+
 
 def get_server_filters(
     search: str | None = None,
-    status_filter: Literal["online", "offline"] | None = None,
+    status_filter: ServerStatus | None = None,
     now: datetime | None = None,
+    last_seen_after: datetime | None = None,
+    last_seen_before: datetime | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
 ) -> list:
     filters = []
 
-    if search:
+    if search and search.strip():
         search_term = f"%{search.strip()}%"
+
         filters.append(
             or_(
                 Server.name.ilike(search_term),
@@ -54,6 +86,18 @@ def get_server_filters(
             filters.append(online_condition)
         else:
             filters.append(not_(online_condition))
+
+    if last_seen_after is not None:
+        filters.append(Server.last_seen_at >= last_seen_after)
+
+    if last_seen_before is not None:
+        filters.append(Server.last_seen_at <= last_seen_before)
+
+    if created_after is not None:
+        filters.append(Server.created_at >= created_after)
+
+    if created_before is not None:
+        filters.append(Server.created_at <= created_before)
 
     return filters
 
@@ -78,17 +122,43 @@ def get_sort_expression(
     return column.asc().nullslast()
 
 
+def safe_csv_value(value: str | None) -> str:
+    if value is None:
+        return ""
+
+    dangerous_prefixes = ("=", "+", "-", "@")
+
+    if value.lstrip(" \t\r\n").startswith(dangerous_prefixes):
+        return f"'{value}"
+
+    return value
+
+
 async def get_filtered_servers(
     session: AsyncSession,
     search: str | None = None,
-    status_filter: Literal["online", "offline"] | None = None,
+    status_filter: ServerStatus | None = None,
     now: datetime | None = None,
     sort_by: SortField = "id",
     sort_order: SortOrder = "asc",
+    last_seen_after: datetime | None = None,
+    last_seen_before: datetime | None = None,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
 ) -> list[Server]:
+    filters = get_server_filters(
+        search=search,
+        status_filter=status_filter,
+        now=now,
+        last_seen_after=last_seen_after,
+        last_seen_before=last_seen_before,
+        created_after=created_after,
+        created_before=created_before,
+    )
+
     statement = (
         select(Server)
-        .where(*get_server_filters(search, status_filter, now))
+        .where(*filters)
         .order_by(
             get_sort_expression(sort_by, sort_order),
             Server.id.asc(),
@@ -96,13 +166,18 @@ async def get_filtered_servers(
     )
 
     result = await session.scalars(statement)
+
     return list(result.all())
 
 
 @router.get("/status")
 async def get_servers_status(
-    search: str | None = Query(default=None, min_length=1, max_length=255),
-    status_filter: Literal["online", "offline"] | None = Query(
+    search: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=255,
+    ),
+    status_filter: ServerStatus | None = Query(
         default=None,
         alias="status",
     ),
@@ -110,13 +185,38 @@ async def get_servers_status(
     sort_order: SortOrder = Query(default="asc"),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
+    last_seen_after: datetime | None = Query(default=None),
+    last_seen_before: datetime | None = Query(default=None),
+    created_after: datetime | None = Query(default=None),
+    created_before: datetime | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
 ) -> dict:
+    validate_date_range(
+        last_seen_after,
+        last_seen_before,
+        "last_seen",
+    )
+
+    validate_date_range(
+        created_after,
+        created_before,
+        "created",
+    )
+
     now = datetime.now(UTC)
 
-    filters = get_server_filters(search, status_filter, now)
+    filters = get_server_filters(
+        search=search,
+        status_filter=status_filter,
+        now=now,
+        last_seen_after=last_seen_after,
+        last_seen_before=last_seen_before,
+        created_after=created_after,
+        created_before=created_before,
+    )
 
     count_statement = select(func.count(Server.id)).where(*filters)
+
     total = await session.scalar(count_statement) or 0
 
     statement = (
@@ -179,15 +279,35 @@ async def get_servers_status(
 
 @router.get("/export")
 async def export_servers(
-    search: str | None = Query(default=None, min_length=1, max_length=255),
-    status_filter: Literal["online", "offline"] | None = Query(
+    search: str | None = Query(
+        default=None,
+        min_length=1,
+        max_length=255,
+    ),
+    status_filter: ServerStatus | None = Query(
         default=None,
         alias="status",
     ),
     sort_by: SortField = Query(default="id"),
     sort_order: SortOrder = Query(default="asc"),
+    last_seen_after: datetime | None = Query(default=None),
+    last_seen_before: datetime | None = Query(default=None),
+    created_after: datetime | None = Query(default=None),
+    created_before: datetime | None = Query(default=None),
     session: AsyncSession = Depends(get_db_session),
 ) -> Response:
+    validate_date_range(
+        last_seen_after,
+        last_seen_before,
+        "last_seen",
+    )
+
+    validate_date_range(
+        created_after,
+        created_before,
+        "created",
+    )
+
     now = datetime.now(UTC)
 
     servers = await get_filtered_servers(
@@ -197,6 +317,10 @@ async def export_servers(
         now=now,
         sort_by=sort_by,
         sort_order=sort_order,
+        last_seen_after=last_seen_after,
+        last_seen_before=last_seen_before,
+        created_after=created_after,
+        created_before=created_before,
     )
 
     output = StringIO()
@@ -234,15 +358,3 @@ async def export_servers(
         media_type="text/csv",
         headers={"Content-Disposition": ('attachment; filename="serverpulse-inventory.csv"')},
     )
-
-
-def safe_csv_value(value: str | None) -> str:
-    if value is None:
-        return ""
-
-    dangerous_prefixes = ("=", "+", "-", "@")
-
-    if value.lstrip(" \t\r\n").startswith(dangerous_prefixes):
-        return f"'{value}"
-
-    return value

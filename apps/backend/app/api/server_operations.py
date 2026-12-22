@@ -144,6 +144,8 @@ async def get_filtered_servers(
     last_seen_before: datetime | None = None,
     created_after: datetime | None = None,
     created_before: datetime | None = None,
+    skip: int = 0,
+    limit: int | None = None,
 ) -> list[Server]:
     filters = get_server_filters(
         search=search,
@@ -162,7 +164,11 @@ async def get_filtered_servers(
             get_sort_expression(sort_by, sort_order),
             Server.id.asc(),
         )
+        .offset(skip)
     )
+
+    if limit is not None:
+        statement = statement.limit(limit)
 
     result = await session.scalars(statement)
     return list(result.all())
@@ -195,12 +201,7 @@ async def get_servers_status_summary(
     statement = select(
         func.count(Server.id).label("total"),
         func.sum(case((online_condition, 1), else_=0)).label("online"),
-        func.sum(
-            case(
-                (Server.last_seen_at.is_(None), 1),
-                else_=0,
-            )
-        ).label("never_seen"),
+        func.sum(case((Server.last_seen_at.is_(None), 1), else_=0)).label("never_seen"),
     ).where(*filters)
 
     result = await session.execute(statement)
@@ -210,14 +211,13 @@ async def get_servers_status_summary(
     online = row.online or 0
     never_seen = row.never_seen or 0
     offline = total - online
-    stale = offline - never_seen
 
     return {
         "total": total,
         "online": online,
         "offline": offline,
         "never_seen": never_seen,
-        "stale_heartbeat": stale,
+        "stale_heartbeat": offline - never_seen,
         "heartbeat_timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
         "generated_at": now.isoformat(),
     }
@@ -322,12 +322,26 @@ async def export_servers(
     last_seen_before: datetime | None = Query(default=None),
     created_after: datetime | None = Query(default=None),
     created_before: datetime | None = Query(default=None),
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=1000, ge=1, le=10000),
     session: AsyncSession = Depends(get_db_session),
 ) -> Response:
     validate_date_range(last_seen_after, last_seen_before, "last_seen")
     validate_date_range(created_after, created_before, "created")
 
     now = datetime.now(UTC)
+
+    filters = get_server_filters(
+        search=search,
+        status_filter=status_filter,
+        now=now,
+        last_seen_after=last_seen_after,
+        last_seen_before=last_seen_before,
+        created_after=created_after,
+        created_before=created_before,
+    )
+
+    total = await session.scalar(select(func.count(Server.id)).where(*filters)) or 0
 
     servers = await get_filtered_servers(
         session=session,
@@ -340,6 +354,8 @@ async def export_servers(
         last_seen_before=last_seen_before,
         created_after=created_after,
         created_before=created_before,
+        skip=skip,
+        limit=limit,
     )
 
     output = StringIO()
@@ -375,5 +391,11 @@ async def export_servers(
     return Response(
         content="\ufeff" + output.getvalue(),
         media_type="text/csv",
-        headers={"Content-Disposition": ('attachment; filename="serverpulse-inventory.csv"')},
+        headers={
+            "Content-Disposition": ('attachment; filename="serverpulse-inventory.csv"'),
+            "X-Total-Count": str(total),
+            "X-Exported-Count": str(len(servers)),
+            "X-Export-Offset": str(skip),
+            "Access-Control-Expose-Headers": ("X-Total-Count, X-Exported-Count, X-Export-Offset"),
+        },
     )

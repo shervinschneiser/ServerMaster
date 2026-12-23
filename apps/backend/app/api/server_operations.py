@@ -11,7 +11,6 @@ from app.api.servers import HEARTBEAT_TIMEOUT, is_server_online
 from app.db.session import get_db_session
 from app.models.server import Server
 
-
 router = APIRouter(prefix="/servers", tags=["Server Operations"])
 
 SortField = Literal[
@@ -396,6 +395,126 @@ async def export_servers(
             "X-Total-Count": str(total),
             "X-Exported-Count": str(len(servers)),
             "X-Export-Offset": str(skip),
-            "Access-Control-Expose-Headers": ("X-Total-Count, X-Exported-Count, X-Export-Offset"),
+            "X-Export-Generated-At": now.isoformat(),
+            "X-Export-Format": "csv",
+            "X-Export-Sort-By": sort_by,
+            "X-Export-Sort-Order": sort_order,
+            "X-Export-Status": status_filter or "all",
+            "Access-Control-Expose-Headers": (
+                "X-Total-Count, "
+                "X-Exported-Count, "
+                "X-Export-Offset, "
+                "X-Export-Generated-At, "
+                "X-Export-Format, "
+                "X-Export-Sort-By, "
+                "X-Export-Sort-Order, "
+                "X-Export-Status"
+            ),
         },
     )
+
+
+@router.get("/export/json")
+async def export_servers_json(
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    status_filter: ServerStatus | None = Query(default=None, alias="status"),
+    sort_by: SortField = Query(default="id"),
+    sort_order: SortOrder = Query(default="asc"),
+    last_seen_after: datetime | None = Query(default=None),
+    last_seen_before: datetime | None = Query(default=None),
+    created_after: datetime | None = Query(default=None),
+    created_before: datetime | None = Query(default=None),
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=1000, ge=1, le=10000),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    validate_date_range(last_seen_after, last_seen_before, "last_seen")
+    validate_date_range(created_after, created_before, "created")
+
+    now = datetime.now(UTC)
+
+    filters = get_server_filters(
+        search=search,
+        status_filter=status_filter,
+        now=now,
+        last_seen_after=last_seen_after,
+        last_seen_before=last_seen_before,
+        created_after=created_after,
+        created_before=created_before,
+    )
+
+    total = await session.scalar(select(func.count(Server.id)).where(*filters)) or 0
+
+    servers = await get_filtered_servers(
+        session=session,
+        search=search,
+        status_filter=status_filter,
+        now=now,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        last_seen_after=last_seen_after,
+        last_seen_before=last_seen_before,
+        created_after=created_after,
+        created_before=created_before,
+        skip=skip,
+        limit=limit,
+    )
+
+    items = []
+
+    for server in servers:
+        online = is_server_online(server, now)
+
+        seconds_since_heartbeat = None
+
+        if server.last_seen_at is not None:
+            seconds_since_heartbeat = max(
+                0,
+                int((now - server.last_seen_at).total_seconds()),
+            )
+
+        items.append(
+            {
+                "id": server.id,
+                "name": server.name,
+                "hostname": server.hostname,
+                "status": "online" if online else "offline",
+                "is_online": online,
+                "created_at": (
+                    server.created_at.isoformat() if server.created_at is not None else None
+                ),
+                "last_seen_at": (
+                    server.last_seen_at.isoformat() if server.last_seen_at is not None else None
+                ),
+                "seconds_since_heartbeat": seconds_since_heartbeat,
+            }
+        )
+
+    return {
+        "metadata": {
+            "generated_at": now.isoformat(),
+            "format": "json",
+            "total": total,
+            "exported": len(items),
+            "skip": skip,
+            "limit": limit,
+            "has_more": skip + len(items) < total,
+            "sort_by": sort_by,
+            "sort_order": sort_order,
+            "filters": {
+                "search": search,
+                "status": status_filter,
+                "last_seen_after": (
+                    last_seen_after.isoformat() if last_seen_after is not None else None
+                ),
+                "last_seen_before": (
+                    last_seen_before.isoformat() if last_seen_before is not None else None
+                ),
+                "created_after": (created_after.isoformat() if created_after is not None else None),
+                "created_before": (
+                    created_before.isoformat() if created_before is not None else None
+                ),
+            },
+        },
+        "servers": items,
+    }

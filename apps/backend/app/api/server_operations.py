@@ -11,6 +11,7 @@ from app.api.servers import HEARTBEAT_TIMEOUT, is_server_online
 from app.db.session import get_db_session
 from app.models.server import Server
 
+
 router = APIRouter(prefix="/servers", tags=["Server Operations"])
 
 SortField = Literal[
@@ -307,6 +308,76 @@ async def get_servers_status(
         "sort_by": sort_by,
         "sort_order": sort_order,
         "heartbeat_timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
+        "servers": items,
+    }
+
+
+@router.get("/status/stale")
+async def get_stale_servers(
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    sort_by: SortField = Query(default="last_seen_at"),
+    sort_order: SortOrder = Query(default="asc"),
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    now = datetime.now(UTC)
+    cutoff = now - HEARTBEAT_TIMEOUT
+
+    filters = get_server_filters(search=search)
+
+    filters.extend(
+        [
+            Server.last_seen_at.is_not(None),
+            Server.last_seen_at < cutoff,
+        ]
+    )
+
+    total = await session.scalar(select(func.count(Server.id)).where(*filters)) or 0
+
+    statement = (
+        select(Server)
+        .where(*filters)
+        .order_by(
+            get_sort_expression(sort_by, sort_order),
+            Server.id.asc(),
+        )
+        .offset(skip)
+        .limit(limit)
+    )
+
+    result = await session.scalars(statement)
+    servers = result.all()
+
+    items = []
+
+    for server in servers:
+        stale_seconds = max(
+            0,
+            int((now - server.last_seen_at).total_seconds()),
+        )
+
+        items.append(
+            {
+                "id": server.id,
+                "name": server.name,
+                "hostname": server.hostname,
+                "status": "stale",
+                "is_online": False,
+                "last_seen_at": server.last_seen_at.isoformat(),
+                "stale_seconds": stale_seconds,
+                "timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
+            }
+        )
+
+    return {
+        "total": total,
+        "returned": len(items),
+        "skip": skip,
+        "limit": limit,
+        "has_more": skip + len(items) < total,
+        "heartbeat_timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
+        "generated_at": now.isoformat(),
         "servers": items,
     }
 

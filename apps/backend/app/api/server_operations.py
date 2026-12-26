@@ -25,6 +25,30 @@ SortField = Literal[
 SortOrder = Literal["asc", "desc"]
 ServerStatus = Literal["online", "offline"]
 
+TimelinePeriod = Literal["day", "week", "month"]
+
+ExportField = Literal[
+    "id",
+    "name",
+    "hostname",
+    "status",
+    "is_online",
+    "created_at",
+    "last_seen_at",
+    "seconds_since_heartbeat",
+]
+
+DEFAULT_EXPORT_FIELDS = [
+    "id",
+    "name",
+    "hostname",
+    "status",
+    "is_online",
+    "created_at",
+    "last_seen_at",
+    "seconds_since_heartbeat",
+]
+
 
 def validate_date_range(
     start: datetime | None,
@@ -131,6 +155,51 @@ def safe_csv_value(value: str | None) -> str:
         return f"'{value}"
 
     return value
+
+
+def select_export_fields(
+    fields: list[ExportField] | None,
+) -> list[str]:
+    if fields is None:
+        return DEFAULT_EXPORT_FIELDS.copy()
+
+    selected = list(dict.fromkeys(fields))
+
+    if not selected:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="At least one export field must be selected",
+        )
+
+    return selected
+
+
+def build_server_export_item(
+    server: Server,
+    now: datetime,
+) -> dict:
+    online = is_server_online(server, now)
+
+    seconds_since_heartbeat = None
+
+    if server.last_seen_at is not None:
+        seconds_since_heartbeat = max(
+            0,
+            int((now - server.last_seen_at).total_seconds()),
+        )
+
+    return {
+        "id": server.id,
+        "name": server.name,
+        "hostname": server.hostname,
+        "status": "online" if online else "offline",
+        "is_online": online,
+        "created_at": (server.created_at.isoformat() if server.created_at is not None else None),
+        "last_seen_at": (
+            server.last_seen_at.isoformat() if server.last_seen_at is not None else None
+        ),
+        "seconds_since_heartbeat": seconds_since_heartbeat,
+    }
 
 
 async def get_filtered_servers(
@@ -382,6 +451,64 @@ async def get_stale_servers(
     }
 
 
+@router.get("/inventory/timeline")
+async def get_server_inventory_timeline(
+    period: TimelinePeriod = Query(default="day"),
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    created_after: datetime | None = Query(default=None),
+    created_before: datetime | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    validate_date_range(created_after, created_before, "created")
+
+    now = datetime.now(UTC)
+
+    filters = get_server_filters(
+        search=search,
+        created_after=created_after,
+        created_before=created_before,
+        now=now,
+    )
+
+    bucket_expression = func.date_trunc(period, Server.created_at)
+
+    statement = (
+        select(
+            bucket_expression.label("bucket"),
+            func.count(Server.id).label("count"),
+        )
+        .where(*filters)
+        .group_by(bucket_expression)
+        .order_by(bucket_expression.asc())
+    )
+
+    result = await session.execute(statement)
+    rows = result.all()
+
+    timeline = [
+        {
+            "period": row.bucket.isoformat(),
+            "count": row.count,
+        }
+        for row in rows
+    ]
+
+    total = sum(item["count"] for item in timeline)
+
+    return {
+        "period": period,
+        "total": total,
+        "buckets": len(timeline),
+        "generated_at": now.isoformat(),
+        "filters": {
+            "search": search,
+            "created_after": (created_after.isoformat() if created_after is not None else None),
+            "created_before": (created_before.isoformat() if created_before is not None else None),
+        },
+        "timeline": timeline,
+    }
+
+
 @router.get("/export")
 async def export_servers(
     search: str | None = Query(default=None, min_length=1, max_length=255),
@@ -392,6 +519,7 @@ async def export_servers(
     last_seen_before: datetime | None = Query(default=None),
     created_after: datetime | None = Query(default=None),
     created_before: datetime | None = Query(default=None),
+    fields: list[ExportField] | None = Query(default=None),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=1000, ge=1, le=10000),
     session: AsyncSession = Depends(get_db_session),
@@ -399,6 +527,7 @@ async def export_servers(
     validate_date_range(last_seen_after, last_seen_before, "last_seen")
     validate_date_range(created_after, created_before, "created")
 
+    selected_fields = select_export_fields(fields)
     now = datetime.now(UTC)
 
     filters = get_server_filters(
@@ -431,30 +560,15 @@ async def export_servers(
     output = StringIO()
     writer = csv.writer(output)
 
-    writer.writerow(
-        [
-            "id",
-            "name",
-            "hostname",
-            "status",
-            "is_online",
-            "created_at",
-            "last_seen_at",
-        ]
-    )
+    writer.writerow(selected_fields)
 
     for server in servers:
-        online = is_server_online(server, now)
+        item = build_server_export_item(server, now)
 
         writer.writerow(
             [
-                server.id,
-                safe_csv_value(server.name),
-                safe_csv_value(server.hostname),
-                "online" if online else "offline",
-                online,
-                server.created_at.isoformat() if server.created_at else "",
-                server.last_seen_at.isoformat() if server.last_seen_at else "",
+                safe_csv_value(str(item[field])) if item[field] is not None else ""
+                for field in selected_fields
             ]
         )
 
@@ -471,6 +585,7 @@ async def export_servers(
             "X-Export-Sort-By": sort_by,
             "X-Export-Sort-Order": sort_order,
             "X-Export-Status": status_filter or "all",
+            "X-Export-Fields": ",".join(selected_fields),
             "Access-Control-Expose-Headers": (
                 "X-Total-Count, "
                 "X-Exported-Count, "
@@ -479,7 +594,8 @@ async def export_servers(
                 "X-Export-Format, "
                 "X-Export-Sort-By, "
                 "X-Export-Sort-Order, "
-                "X-Export-Status"
+                "X-Export-Status, "
+                "X-Export-Fields"
             ),
         },
     )
@@ -495,6 +611,7 @@ async def export_servers_json(
     last_seen_before: datetime | None = Query(default=None),
     created_after: datetime | None = Query(default=None),
     created_before: datetime | None = Query(default=None),
+    fields: list[ExportField] | None = Query(default=None),
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=1000, ge=1, le=10000),
     session: AsyncSession = Depends(get_db_session),
@@ -502,6 +619,7 @@ async def export_servers_json(
     validate_date_range(last_seen_after, last_seen_before, "last_seen")
     validate_date_range(created_after, created_before, "created")
 
+    selected_fields = select_export_fields(fields)
     now = datetime.now(UTC)
 
     filters = get_server_filters(
@@ -534,32 +652,9 @@ async def export_servers_json(
     items = []
 
     for server in servers:
-        online = is_server_online(server, now)
+        export_item = build_server_export_item(server, now)
 
-        seconds_since_heartbeat = None
-
-        if server.last_seen_at is not None:
-            seconds_since_heartbeat = max(
-                0,
-                int((now - server.last_seen_at).total_seconds()),
-            )
-
-        items.append(
-            {
-                "id": server.id,
-                "name": server.name,
-                "hostname": server.hostname,
-                "status": "online" if online else "offline",
-                "is_online": online,
-                "created_at": (
-                    server.created_at.isoformat() if server.created_at is not None else None
-                ),
-                "last_seen_at": (
-                    server.last_seen_at.isoformat() if server.last_seen_at is not None else None
-                ),
-                "seconds_since_heartbeat": seconds_since_heartbeat,
-            }
-        )
+        items.append({field: export_item[field] for field in selected_fields})
 
     return {
         "metadata": {
@@ -572,6 +667,7 @@ async def export_servers_json(
             "has_more": skip + len(items) < total,
             "sort_by": sort_by,
             "sort_order": sort_order,
+            "fields": selected_fields,
             "filters": {
                 "search": search,
                 "status": status_filter,

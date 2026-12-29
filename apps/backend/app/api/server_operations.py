@@ -24,7 +24,6 @@ SortField = Literal[
 
 SortOrder = Literal["asc", "desc"]
 ServerStatus = Literal["online", "offline"]
-
 TimelinePeriod = Literal["day", "week", "month"]
 
 ExportField = Literal[
@@ -451,6 +450,63 @@ async def get_stale_servers(
     }
 
 
+@router.get("/status/by-hostname")
+async def get_servers_status_by_hostname(
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    now = datetime.now(UTC)
+    online_condition = get_online_condition(now)
+
+    filters = get_server_filters(
+        search=search,
+        now=now,
+    )
+
+    statement = (
+        select(
+            Server.hostname.label("hostname"),
+            func.count(Server.id).label("total"),
+            func.sum(case((online_condition, 1), else_=0)).label("online"),
+        )
+        .where(*filters)
+        .group_by(Server.hostname)
+        .order_by(Server.hostname.asc().nullslast())
+    )
+
+    result = await session.execute(statement)
+    rows = result.all()
+
+    items = []
+
+    for row in rows:
+        total = row.total or 0
+        online = row.online or 0
+
+        items.append(
+            {
+                "hostname": row.hostname,
+                "total": total,
+                "online": online,
+                "offline": total - online,
+                "online_percentage": (round((online / total) * 100, 2) if total > 0 else 0),
+            }
+        )
+
+    total_servers = sum(item["total"] for item in items)
+    online_servers = sum(item["online"] for item in items)
+
+    return {
+        "total": total_servers,
+        "online": online_servers,
+        "offline": total_servers - online_servers,
+        "hostname_count": len(items),
+        "heartbeat_timeout_seconds": int(HEARTBEAT_TIMEOUT.total_seconds()),
+        "generated_at": now.isoformat(),
+        "hostnames": items,
+    }
+
+
 @router.get("/inventory/timeline")
 async def get_server_inventory_timeline(
     period: TimelinePeriod = Query(default="day"),
@@ -576,7 +632,7 @@ async def export_servers(
         content="\ufeff" + output.getvalue(),
         media_type="text/csv",
         headers={
-            "Content-Disposition": ('attachment; filename="serverpulse-inventory.csv"'),
+            "Content-Disposition": 'attachment; filename="serverpulse-inventory.csv"',
             "X-Total-Count": str(total),
             "X-Exported-Count": str(len(servers)),
             "X-Export-Offset": str(skip),

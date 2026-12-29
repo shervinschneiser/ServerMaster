@@ -565,6 +565,76 @@ async def get_server_inventory_timeline(
     }
 
 
+@router.get("/inventory/recent")
+async def get_recently_registered_servers(
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=50, ge=1, le=100),
+    created_after: datetime | None = Query(default=None),
+    created_before: datetime | None = Query(default=None),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    validate_date_range(created_after, created_before, "created")
+
+    now = datetime.now(UTC)
+
+    filters = get_server_filters(
+        search=search,
+        created_after=created_after,
+        created_before=created_before,
+        now=now,
+    )
+
+    total = await session.scalar(select(func.count(Server.id)).where(*filters)) or 0
+
+    statement = (
+        select(Server)
+        .where(*filters)
+        .order_by(
+            Server.created_at.desc().nullslast(),
+            Server.id.desc(),
+        )
+        .offset(skip)
+        .limit(limit)
+    )
+
+    result = await session.scalars(statement)
+    servers = result.all()
+
+    items = []
+
+    for server in servers:
+        items.append(
+            {
+                "id": server.id,
+                "name": server.name,
+                "hostname": server.hostname,
+                "created_at": (
+                    server.created_at.isoformat() if server.created_at is not None else None
+                ),
+                "last_seen_at": (
+                    server.last_seen_at.isoformat() if server.last_seen_at is not None else None
+                ),
+                "status": ("online" if is_server_online(server, now) else "offline"),
+            }
+        )
+
+    return {
+        "total": total,
+        "returned": len(items),
+        "skip": skip,
+        "limit": limit,
+        "has_more": skip + len(items) < total,
+        "generated_at": now.isoformat(),
+        "filters": {
+            "search": search,
+            "created_after": (created_after.isoformat() if created_after is not None else None),
+            "created_before": (created_before.isoformat() if created_before is not None else None),
+        },
+        "servers": items,
+    }
+
+
 @router.get("/export")
 async def export_servers(
     search: str | None = Query(default=None, min_length=1, max_length=255),

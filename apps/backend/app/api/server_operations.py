@@ -1,5 +1,5 @@
 import csv
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from io import StringIO
 from typing import Literal
 
@@ -632,6 +632,70 @@ async def get_recently_registered_servers(
             "created_before": (created_before.isoformat() if created_before is not None else None),
         },
         "servers": items,
+    }
+
+
+@router.get("/inventory/age-distribution")
+async def get_server_inventory_age_distribution(
+    search: str | None = Query(default=None, min_length=1, max_length=255),
+    session: AsyncSession = Depends(get_db_session),
+) -> dict:
+    now = datetime.now(UTC)
+
+    filters = get_server_filters(
+        search=search,
+        now=now,
+    )
+
+    bucket_expression = case(
+        (Server.created_at.is_(None), "unknown"),
+        (Server.created_at >= now - timedelta(days=7), "last_7_days"),
+        (Server.created_at >= now - timedelta(days=30), "last_30_days"),
+        (Server.created_at >= now - timedelta(days=90), "last_90_days"),
+        (Server.created_at >= now - timedelta(days=365), "last_365_days"),
+        else_="older",
+    )
+
+    statement = (
+        select(
+            bucket_expression.label("age_bucket"),
+            func.count(Server.id).label("count"),
+        )
+        .where(*filters)
+        .group_by(bucket_expression)
+    )
+
+    result = await session.execute(statement)
+    rows = result.all()
+
+    counts = {row.age_bucket: row.count for row in rows}
+
+    bucket_order = [
+        "last_7_days",
+        "last_30_days",
+        "last_90_days",
+        "last_365_days",
+        "older",
+        "unknown",
+    ]
+
+    buckets = [
+        {
+            "bucket": bucket,
+            "count": counts.get(bucket, 0),
+        }
+        for bucket in bucket_order
+    ]
+
+    total = sum(item["count"] for item in buckets)
+
+    return {
+        "total": total,
+        "generated_at": now.isoformat(),
+        "filters": {
+            "search": search,
+        },
+        "buckets": buckets,
     }
 
 
